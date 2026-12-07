@@ -1,0 +1,5 @@
+{"data": [{"id": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-dev/providers/Microsoft.EventHub/namespaces/dev-eh-02",
+ "name": "dev-eh-02", "resourceGroup": "rg-dev", "subscriptionId": "11111111-2222-3333-4444-555555555555",
+ "location": "eastus", "sku": {"name": "Standard", "tier": "Standard", "capacity": 2}, "tags": {},
+ "properties": {"createdAt": "2026-11-30T10:00:00Z", "isAutoInflateEnabled": true,
+                "maximumThroughputUnits": 4, "provisioningState": "Succeeded"}}]}

@@ -1,0 +1,7 @@
+# Time-boxed, owner-approved acknowledgements. A suppressed finding is still reported (in its own
+# section, excluded from savings totals). When `expires` passes it re-enters review automatically.
+suppressions: []
+# - name: dev-eh-dr-secondary          # or resource_id: /subscriptions/.../namespaces/...
+#   owner: platform-team@example.com
+#   reason: Geo-DR secondary, validated with owner
+#   expires: 2027-03-31

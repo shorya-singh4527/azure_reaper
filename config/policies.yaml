@@ -1,0 +1,25 @@
+exclusions:
+  tags:                      # namespaces carrying any of these tags are reported as excluded
+    reaper:ignore: "true"
+  name_patterns: []          # fnmatch patterns, e.g. "prod-*"
+  resource_groups: []
+
+ownership:
+  tag_keys: [owner, team, costcenter, contact]
+
+idle:
+  required_metrics:
+    - IncomingMessages
+    - OutgoingMessages
+    - IncomingBytes
+    - OutgoingBytes
+    - ActiveConnections
+    - ConnectionsOpened
+  # Azure Monitor sometimes returns series with no values for an idle namespace.
+  # false = treat "no data" as UNKNOWN (safe default). true = treat NO_DATA on a
+  # *successful* query as zero, with reduced confidence.
+  no_data_counts_as_zero: false
+  connection_activity_threshold: 0
+
+confidence:
+  min_window_days: 30

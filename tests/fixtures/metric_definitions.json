@@ -1,0 +1,9 @@
+{"value": [
+ {"name": {"value": "IncomingMessages"}, "dimensions": [{"value": "EntityName"}]},
+ {"name": {"value": "OutgoingMessages"}, "dimensions": [{"value": "EntityName"}]},
+ {"name": {"value": "IncomingBytes"}, "dimensions": [{"value": "EntityName"}]},
+ {"name": {"value": "OutgoingBytes"}, "dimensions": [{"value": "EntityName"}]},
+ {"name": {"value": "ConnectionsOpened"}, "dimensions": []},
+ {"name": {"value": "ActiveConnections"}, "dimensions": []},
+ {"name": {"value": "Size"}, "dimensions": [{"value": "EntityName"}]}
+]}

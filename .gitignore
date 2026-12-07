@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+logs/*
+!logs/.gitkeep
+data/*/*
+!data/*/.gitkeep
+data/.reaper.lock
