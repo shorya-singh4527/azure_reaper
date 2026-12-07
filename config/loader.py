@@ -97,7 +97,7 @@ def parse_settings(data: dict[str, Any]) -> Settings:
     sub = str(_get(data, "azure", "subscription_id", default=""))
     if not _GUID.match(sub):
         errors.append("azure.subscription_id must be a subscription GUID (placeholder not replaced?)")
-    auth = str(_get(data, "azure", "authentication", default="managed_identity"))
+    auth = str(_get(data, "azure", "authentication", default="azure_cli"))
     if auth not in ("managed_identity", "azure_cli"):
         errors.append("azure.authentication must be 'managed_identity' or 'azure_cli'")
     lookback = _get(data, "metrics", "lookback_days", default=90)

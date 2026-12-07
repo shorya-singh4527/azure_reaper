@@ -7,7 +7,7 @@ GOOD = {"azure": {"subscription_id": "11111111-2222-3333-4444-555555555555"},
 
 def test_valid_defaults():
     s = parse_settings(GOOD)
-    assert s.lookback_days == 90 and s.mode == "report_only" and s.authentication == "managed_identity"
+    assert s.lookback_days == 90 and s.mode == "report_only" and s.authentication == "azure_cli"
 
 
 def test_placeholder_subscription_rejected():

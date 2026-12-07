@@ -1,6 +1,6 @@
 azure:
   subscription_id: "DEV_SUBSCRIPTION_ID"      # REQUIRED: replace with the Dev subscription GUID
-  authentication: managed_identity           # managed_identity | azure_cli (local dev only)
+  authentication: azure_cli                   # default: credentials from az login
   managed_identity_client_id: null           # set only for a user-assigned identity
 
 crawler:

@@ -1,195 +1,168 @@
-# Azure Reaper v0.1 — Event Hubs idle resource detection
+# Azure Reaper — Event Hubs idle resource detection
 
-Read-only crawler that discovers Event Hubs namespaces in **one** Dev subscription, correlates
-inventory + Azure Monitor metrics + Cost Management data, and writes explainable findings plus weekly
-HTML/CSV reports. It never modifies or deletes anything.
+Azure Reaper is a scheduled, read-only Python application that identifies Azure Event Hubs namespaces with little or no measured usage over a configurable observation window. It joins Azure inventory, Azure Monitor activity metrics, Cost Management data, and dependency/protection signals. The result is an explainable review report; the program does not change or delete Azure resources.
 
+The first version targets Event Hubs namespaces in one subscription. The namespace is the finding and cost unit because throughput capacity is provisioned and billed at namespace level. Individual Event Hubs are inspected for activity detail and Capture configuration, but are not assigned separate namespace costs.
 
-## Step-by-step: from zero to first report
+## Executive overview
 
-**0. Prerequisites** (on the Linux VM)
-* Python 3.10+ (`python3 --version`), outbound HTTPS to `management.azure.com` and `login.microsoftonline.com`.
-* The VM has a managed identity (Azure portal -> VM -> Identity). Note whether it is system- or user-assigned.
+A weekly run answers four practical questions:
 
-**1. Install**
+1. Which Event Hubs namespaces exist, and which child Event Hubs do they contain?
+2. Did Azure Monitor observe traffic or connections during the configured window (90 days by default)?
+3. What was the namespace's trailing 30-day and historical cost, if Cost Management has data?
+4. Are there signs of an intentional dependency or protection, such as Geo-DR, Capture, a private endpoint, or a resource lock?
+
+The result classifies each namespace as **active**, **potentially idle**, **unknown**, or **excluded**. Missing metrics produce unknown by default; they are never silently interpreted as zero. A potentially idle result is a prompt for the service owner to review, not approval to delete. Confidence describes confidence in the inactivity signal, not confidence that deletion is safe.
+
+## How the pieces fit together
+
+```text
+main.py -> config + authentication -> orchestrator -> Event Hubs crawler
+                                               |-> inventory / metrics / cost / signals collectors
+                                               |-> correlate -> detect -> confidence + recommendations
+                                               |-> history + JSON snapshots -> HTML / CSV / text reports
+```
+
+### Component guide
+
+| Component | Files | Why it exists / what it does |
+| --- | --- | --- |
+| Command-line entry point | `main.py` | Parses scan and `--probe` options, loads and validates YAML configuration, starts logging, maps scan outcomes to scheduler-friendly exit codes. |
+| Configuration | `config/settings.yaml`, `config/policies.yaml`, `config/suppressions.yaml`, `config/loader.py` | Separates environment choices from code: subscription, auth, lookback, output paths, required metrics, exclusions, owner tags and time-boxed exceptions. The loader checks values before making cloud calls. |
+| Authentication | `auth/azure_auth.py` | Creates one credential used by the entire run. By default this is `AzureCliCredential`: run `az login` and select the intended subscription context. Managed Identity is still an explicit configuration option. |
+| ARM client | `collectors/arm_client.py`, `utils/retry.py` | Centralizes authenticated Azure REST calls, pagination, timeouts, throttling handling and retry/backoff. Collectors use this boundary instead of each implementing HTTP behavior. |
+| Scan coordinator | `engine/orchestrator.py` | Validates subscription access, acquires the single-run lock, invokes registered crawlers, records collector status, reconciles history, persists data and builds reports. It is resource-type agnostic. |
+| Crawler contract | `core/crawler.py` | Defines the common input/output shape for a resource crawler. This lets a future resource type participate in orchestration without changing the scan lifecycle. |
+| Event Hubs crawler | `engine/eventhub_crawler.py` | Sequences the Event Hubs collectors, joins their results, applies exclusions and suppressions, evaluates each namespace, and creates findings. |
+| Inventory collector | `collectors/eventhub_inventory.py` | Uses Resource Graph to find namespaces, then Event Hubs ARM endpoints to enumerate child hubs and enrich properties that may be absent from Resource Graph. |
+| Metrics collector | `collectors/eventhub_metrics.py` | Discovers supported metrics, queries namespace metrics for the observation window, and gathers per-hub detail where Azure exposes the `EntityName` dimension. It preserves `ok`, `no_data`, `unsupported`, and `error` separately. |
+| Cost collector | `collectors/eventhub_cost.py` | Queries Cost Management by namespace resource ID for trailing-30-day and historical costs. A missing cost row stays missing; it is not reported as zero. |
+| Signals collector | `collectors/eventhub_signals.py` | Checks Geo-DR pairing, Capture, private endpoint connections, resource locks, and Activity Log writes. Dependencies affect confidence/recommendations, not the measured activity verdict. Activity Log writes are informational. |
+| Correlator | `engine/correlator.py`, `models/context.py` | Joins inventory, metrics, cost and signals by normalized ARM resource ID into one typed assessment context per namespace. |
+| Idle and age detectors | `engine/idle_detector.py`, `engine/age_detector.py` | Apply explicit rules. Positive traffic makes a namespace active; complete zero readings can make it potentially idle; incomplete evidence makes it unknown. Age alone never means idle. |
+| Policy engine | `policies/policy_engine.py` | Applies exclusion tags, name patterns, resource groups, owner-tag lookup and active suppressions. |
+| Confidence and recommendations | `engine/confidence_engine.py`, `engine/recommendation_engine.py` | Explain evidence quality and produce ordered human review steps. Dependency/protection signals lower confidence but do not change the activity result. |
+| Finding builder | `engine/finding_aggregator.py`, `models/finding.py` | Gives findings stable identity, gathers reasons and evidence, and removes duplicates so weekly comparisons can track the same namespace over time. |
+| Typed data models | `models/` | Represent namespaces, metrics, costs, signals, assessment contexts, findings and scan status. Types keep unknowns and failure states explicit as data moves between components. |
+| Storage and history | `storage/file_store.py`, `storage/history.py`, `storage/lock.py` | Writes local JSON snapshots atomically with restrictive permissions, compares the current findings with a previous baseline, and prevents concurrent scans. Incomplete scans cannot resolve old findings. |
+| Report generation | `reporting/report_builder.py`, `reporting/html_report.py`, `reporting/csv_report.py` | Builds an executive summary and detailed evidence in HTML, spreadsheet-friendly CSV, and plain text. Cost categories stay distinct and report strings are escaped/safened. |
+| Logging and utilities | `utils/logging.py`, `utils/time_utils.py`, `utils/serialization.py` | Provide structured logs, consistent UTC windows and safe conversion of typed objects to JSON. |
+| Tests and fixtures | `tests/` | Exercise rules and end-to-end flow offline with fake Azure responses. They do not prove live Azure API contracts; validate those with `--probe` before relying on a subscription run. |
+
+## Activity and cost semantics
+
+- **Potentially idle:** all required metrics returned actual data and all observed values were zero.
+- **Active:** at least one required activity metric had a positive reading. Positive evidence wins even if another metric is unavailable.
+- **Unknown:** a required metric was missing, unsupported or failed. This is the safe default for uncertainty.
+- **No data:** Azure accepted the query but returned no values. By default this is unknown. A policy can treat no-data as zero after environment-specific validation, with a confidence penalty.
+- **Age:** the default 90-day age threshold adjusts confidence and recommendations; it never triggers an idle verdict alone.
+- **Confidence:** high/medium/low/unknown summarizes how strong the inactivity evidence is. Retained data, young or unknown age, non-Standard SKU, assumed-zero metrics and dependency or protection signals can lower it.
+- **Cost:** namespace-level trailing 30-day cost is presented as current expenditure and a possible future monthly projection. Historical expenditure is already spent. Realized savings are not measured in this version. Missing or unavailable cost is never fabricated as zero.
+- **Resolution:** a previous finding is resolved only when inventory succeeded and the namespace is positively observed as active, gone, or newly excluded. Otherwise the finding is carried forward.
+
+## Quick start
+
+### Prerequisites
+
+- Python 3.10 or newer.
+- Azure CLI installed and available as `az`.
+- Read access to the target subscription and the Azure APIs listed below.
+- Outbound HTTPS to Azure Resource Manager and Microsoft identity endpoints.
+
+### Install and authenticate
+
 ```bash
-unzip azure-reaper.zip && cd azure-reaper
-python3 -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv
+. .venv/bin/activate
 pip install -r requirements.txt
-pip install pytest            # only needed to run the tests
+az login
+az account set --subscription <subscription-id>
+az account show --query '{name:name,id:id}' -o table
 ```
 
-**2. Run the tests (no Azure needed)**
-```bash
-pytest -q          # expect all green; 1 skipped (the opt-in real-subscription test)
-```
+The default configuration uses the signed-in Azure CLI session. No managed identity is required for the default workflow. To use Managed Identity instead, set `azure.authentication: managed_identity` in `config/settings.yaml`; set `azure.managed_identity_client_id` only for a user-assigned identity.
 
-**3. Find the subscription ID and the identity's principal ID**
-```bash
-az account show --query id -o tsv                                   # Dev subscription ID
-az vm show -g <vm-rg> -n <vm-name> --query identity.principalId -o tsv   # system-assigned identity
-# user-assigned: az identity show -g <rg> -n <identity-name> --query "{p:principalId,c:clientId}"
-```
+### Grant read-only access
 
-**4. Grant read-only roles at the Dev subscription scope** (needs someone with Owner/User Access Administrator)
-```bash
-SUB=<subscription-id>; PID=<principal-id>
-for ROLE in "Reader" "Monitoring Reader" "Cost Management Reader"; do
-  az role assignment create --assignee-object-id $PID --assignee-principal-type ServicePrincipal \
-     --role "$ROLE" --scope /subscriptions/$SUB
-done
-```
-Role assignments can take a few minutes to propagate. Do NOT assign Contributor or Owner.
+Have a subscription administrator assign the signed-in identity these roles at the target subscription scope:
 
-**5. Confirm the VM can get a managed-identity token** (do not paste the output anywhere)
-```bash
-curl -s -H Metadata:true "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/" | head -c 80
-```
-A JSON response starting with `{"access_token"` means it works.
+| Role | Purpose |
+| --- | --- |
+| Reader | Discover namespaces and read Event Hubs, namespace properties, locks and Activity Log |
+| Monitoring Reader | Read Azure Monitor metric definitions and values |
+| Cost Management Reader | Read namespace costs through Cost Management |
 
-**6. Configure**
-Edit `config/settings.yaml`: set `azure.subscription_id`; set `azure.managed_identity_client_id` only for a
-user-assigned identity. Keep `execution.mode: report_only`. Review `config/policies.yaml` (owner tag keys, exclusions).
+No write role is needed. Ensure the Azure CLI account has the intended tenant and subscription selected before running.
 
-**7. Probe one namespace first (strongly recommended)**
-Pick your known old, unused namespace and run:
+### Configure and run
+
+Edit `config/settings.yaml` and replace the `DEV_SUBSCRIPTION_ID` placeholder with the subscription GUID. Keep `execution.mode: report_only`. Review `config/policies.yaml` and `config/suppressions.yaml` for organization-specific exclusions and ownership tags.
+
+First, diagnose one known namespace:
+
 ```bash
 python main.py --probe <namespace-name>
 ```
-It prints, for that namespace only, each metric's classification (ok / no_data / unsupported / error), the dependency
-checks (Geo-DR, Capture, private endpoints, locks), the cost row, and **hints** on what to change. The full raw Azure
-responses are saved to `data/probe/` (0600) so you can see exactly what the APIs return. Typical outcomes:
-* All metrics `ok` with zeros: you are good, go to step 8.
-* Metrics `no_data` for an idle namespace: Azure returns empty series when idle. Set `idle.no_data_counts_as_zero: true`
-  in `config/policies.yaml` (confidence is then reduced one level) and re-probe.
-* Missing cost row / `createdAt` / dependency-check errors: see the hint text (usually a missing role).
 
-Optional manual cross-check of the metric catalogue with Azure CLI:
+The probe reports what Azure returned for that namespace, how metrics were classified, which dependency checks succeeded, and any likely missing configuration or permission. It stores raw probe responses under the configured data directory for troubleshooting. Check the probe output before treating empty metric series as zero.
+
+Then run a full scan:
+
 ```bash
-NS=/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.EventHub/namespaces/<name>
-az rest --method get --url "https://management.azure.com$NS/providers/microsoft.insights/metricDefinitions?api-version=2018-01-01" \
-  --query "value[].{name:name.value,dims:dimensions[].value,aggs:supportedAggregationTypes}" -o json
+python main.py
 ```
 
-**8. First run**
-```bash
-python main.py ; echo "exit=$?"      # 0 = completed, 2 = partial, 1 = failed, 3 = already running
-```
-(For a quick local trial from your laptop instead of the VM, set `authentication: azure_cli` and run `az login` first.)
+Optional paths can be supplied with `--config`, `--policies`, and `--suppressions`.
 
-**9. Read the results**
-* Open `data/reports/<YYYY-MM-DD>/report.html` (executive summary, cost view, findings, history).
-* Open `data/reports/<YYYY-MM-DD>/findings.csv` in Excel.
-* `data/reports/<YYYY-MM-DD>/summary.txt` is a short plain-text digest you can paste into email or Teams.
-* If the scan is `partial`, open `data/scans/<YYYY-MM-DD>.json`: each collector lists its errors (e.g. HTTP 403 = missing role).
-* Logs: `logs/reaper.log` (JSON lines).
+Exit codes are `0` for completed, `2` for partial results, `1` for failure, and `3` when another scan is already running. A partial scan can still contain useful findings; review its scan metadata and collector errors before making decisions.
 
-**10. Confirm the success criterion**
-The known old, unused Dev namespace should appear under "Potentially idle namespaces" with its age, SKU, zero
-activity, trailing-30-day cost and a confidence level. If it shows under "unknown activity" instead, follow Troubleshooting.
+## Outputs and operation
 
-**11. Schedule weekly**
-```bash
-crontab -e
+By default, files are written beneath `./data`:
+
+- `inventory/<date>.json`: discovered namespaces and collected data.
+- `findings/<date>.json`: detailed finding records.
+- `scans/<date>.json`: scan status, timing, counts, collector errors and report paths.
+- `reports/<date>/report.html`: executive summary, evidence, costs, recommendations and historical comparison.
+- `reports/<date>/findings.csv`: flat finding rows for analysis in Excel.
+- `reports/<date>/summary.txt`: short digest for sharing.
+- `logs/reaper.log`: structured JSON lines.
+
+A scan takes a filesystem lock. Snapshot files are written atomically; rerunning on the same date replaces that date's snapshot. Findings compare against the latest earlier readable snapshot. Store and back up `data/` according to your organization's handling requirements because inventory and cost details may be sensitive.
+
+For a weekly Monday 06:00 run on Linux, an example cron entry is:
+
+```cron
 0 6 * * 1 cd /opt/azure-reaper && .venv/bin/python main.py >> logs/cron.out 2>&1
 ```
-Run it manually twice (on different days) once before relying on cron, to check the "new / persistent / resolved"
-comparison works. Alert on a non-zero exit code if your scheduler supports it.
 
-**12. Ongoing use**
-* Namespace is intentionally idle (e.g. DR secondary): add an entry to `config/suppressions.yaml` with the owner, reason and an expiry date.
-  It stays visible in its own report section, is excluded from savings totals, and re-enters review automatically when it expires.
-* To hide a namespace entirely (not recommended), tag it `reaper:ignore=true` or use `exclusions` in `policies.yaml`.
-* Findings are review prompts. Contact the owner first; nothing here deletes anything.
+Run manually on different dates first so you can observe the new/persistent/resolved comparison. Alert on non-zero exit codes and review partial scan status.
 
-## Setup (reference)
-```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt            # azure-identity, PyYAML (runtime)
-pip install pytest ruff mypy types-PyYAML  # dev
+## Important safety and validation notes
+
+- This version is report-only and has no deletion or remediation path.
+- Ninety days is the default metric window, configurable up to 93 days.
+- A rarely used seasonal integration can be idle for 90 days and still be needed. Contact the owner and review dependencies before any separate change process.
+- `config/suppressions.yaml` is for owner-acknowledged intentional idleness. Entries have an owner, reason and expiry; expired entries return to review.
+- Azure API contracts were developed against documented REST shapes and fake responses. Before a production or executive demo against live data, run `--probe` on a known namespace and verify metric names/aggregations, `createdAt`, dependency checks and Cost Management results in your environment.
+- Cost Management data may lag by roughly 24–48 hours. The historical window is limited to the configured maximum of 360 days; it cannot reconstruct all spend since a resource was created years ago.
+
+## Repository layout
+
+```text
+auth/          Credential construction
+collectors/    Azure REST client and Event Hubs data collectors
+config/        Runtime settings, policies and suppressions
+core/          Resource crawler interface
+engine/        Orchestration, crawler and detection/intelligence logic
+models/        Typed records passed between components
+policies/      Exclusion, owner and suppression rules
+reporting/     HTML, CSV and text output
+storage/       Local snapshots, history comparison and scan lock
+tests/         Offline unit/integration tests and Azure response fixtures
 ```
-Edit `config/settings.yaml`: set `azure.subscription_id` (startup fails fast on the placeholder).
-Use `azure.managed_identity_client_id` only for a *user-assigned* identity.
 
-## Authentication
-Default: `ManagedIdentityCredential` (system-assigned, or user-assigned via client id). One credential
-instance is shared by all calls. `authentication: azure_cli` is for local testing only. No secrets
-are stored or logged.
+## Development
 
-## Required Azure RBAC (assign at the Dev subscription scope; no write roles)
-| Role | Needed for |
-|---|---|
-| Reader | Resource Graph, subscription check, namespace/Event Hub reads, metric definitions |
-| Monitoring Reader | Azure Monitor metrics |
-| Cost Management Reader | Cost Management Query API |
-
-## Run
-```bash
-python main.py [--config config/settings.yaml] [--policies config/policies.yaml]
-```
-Exit codes: `0` completed, `2` partial (some collector failed / some namespace UNKNOWN), `1` failed,
-`3` another scan is running (flock-based lock at `data/.reaper.lock`).
-
-Weekly cron (Mondays 06:00): `0 6 * * 1 cd /opt/azure-reaper && .venv/bin/python main.py >> logs/cron.out 2>&1`
-
-## Output (`storage.base_directory`)
-`inventory/<date>.json`, `findings/<date>.json`, `scans/<date>.json`, `reports/<date>/report.html|findings.csv`.
-Files are written atomically (0600; directories 0700). Logs are JSON lines in `logs/reaper.log`.
-Re-running on the same day overwrites that day's files; history compares against the latest earlier snapshot.
-
-## Detection semantics
-* Default observation window is **90 days** (Azure Monitor keeps 93), long enough to catch quarterly workloads.
-* `POTENTIALLY_IDLE`: every required metric returned data and all are zero (messages, bytes, connections).
-* `ACTIVE`: any positive reading (even if other metrics are missing).
-* `UNKNOWN`: required metric missing/unsupported/failed. Missing is **never** treated as zero.
-* Age (default 90d) only adjusts confidence/recommendations; it never flags a namespace by itself.
-* Confidence (HIGH/MEDIUM/LOW/UNKNOWN) is confidence in the *inactivity*, with listed factors. It is never
-  approval to delete. Retained data (`Size > 0`), young age, non-Standard SKU, or zero-from-no-data lower it.
-* A previous finding is resolved only when the scan's inventory succeeded AND the namespace is gone or positively
-  ACTIVE (or newly excluded). Failed/incomplete scans carry findings forward.
-
-## Dependency signals (new)
-Per namespace, Reaper also checks Geo-DR pairing, Capture on any Event Hub, private endpoint connections and resource
-locks. These never change the activity result; they lower confidence by **one level in total** (so signals don't stack) and
-add recommendations (e.g. "verify DR role before touching either namespace"). If a check could not run, that also lowers
-confidence and blocks the "consider decommissioning" recommendation. The Activity Log write count (last <=90 days) is
-informational only, because IaC pipelines also produce writes.
-Note: Capture is treated as disabled when ARM omits `captureDescription` on a successful Event Hub list.
-
-## Suppressions
-`config/suppressions.yaml` entries need `name` or `resource_id`, `owner`, `reason` and an ISO `expires` date; startup fails
-fast if they are malformed. Suppressed findings keep their history (`first_detected`) and are shown separately.
-
-## Cost semantics and limits
-* Namespace is the financial unit; Standard throughput units are billed per namespace and are never split across Event Hubs.
-* One Cost Management query per window (trailing 30d = "current monthly"; `history_days` = "historical"), grouped by ResourceId.
-* Reports keep four figures separate: historical spend, current monthly spend, potential future savings (projection),
-  verified realized savings (**not measured in v0.1**).
-* No cost row => `no_data`; query failure => `unavailable`. Neither is shown as 0, and neither blocks analysis.
-* Cost data lags ~24-48h; if the namespace had no spend in the last 30 days but had earlier spend, monthly cost shows n/a.
-
-## Policies (`config/policies.yaml`)
-Exclusion tags/name patterns/resource groups, owner tag keys, required metrics, `no_data_counts_as_zero`
-(default false), connection threshold, minimum confident window.
-
-## Extending
-Implement the `Crawler` protocol (`core/crawler.py`) and add it to `CRAWLER_REGISTRY` in `engine/orchestrator.py`.
-
-## Troubleshooting
-* `HTTP 403` on a collector: missing role from the RBAC table (the failure is listed in the report banner and scan JSON).
-* Namespace shows UNKNOWN: check `scans/<date>.json` collector errors; Azure Monitor may return empty series for an idle
-  namespace. If that matches your environment, consider `no_data_counts_as_zero: true` (confidence is reduced).
-* `another scan is running`: a previous run holds the lock; the lock is released automatically if the process dies.
-
-## Tests
-`pytest` (78 tests, all offline; Azure is replaced by a routed fake ARM client). Real-subscription smoke test is opt-in:
-`REAPER_IT_SUBSCRIPTION=<guid> pytest tests/integration` (read-only calls only).
-
-## Verification status — READ THIS
-Built in a sandbox without network access or the Azure SDKs. The Azure REST contracts (Resource Graph `2021-03-01`,
-Event Hubs `2024-01-01`, Monitor `2018-01-01`, Cost Management `2023-11-01`, Authorization locks `2016-09-01`,
-Activity Log `2015-04-01`) are written from documentation knowledge and exercised only against fakes.
-`python main.py --probe <namespace>` is the quickest way to validate them against your Dev subscription. Specifically
-confirm: metric names/aggregations/`EntityName` dimension; the Cost query (`ResourceType` filter, `ResourceId` grouping,
-`history_days` max 360); `createdAt` and `privateEndpointConnections` on the namespace; and the Activity Log
-`resourceUri` filter (informational signal only, so a failure there does not affect results).
+Install development tools with `pip install -e '.[dev]'` (or install the packages in the project optional `dev` group), then run `pytest`. Tests are offline and use fake ARM responses. The opt-in real-subscription integration test is read-only and requires `REAPER_IT_SUBSCRIPTION` to be set; use it only with an explicitly selected test subscription.

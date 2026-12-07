@@ -1,6 +1,6 @@
-"""Credential construction. Managed Identity by default; Azure CLI only for local development.
+"""Credential construction. Azure CLI credentials are the default (run ``az login`` first).
 
-One credential instance is created per run and shared by all Azure calls.
+Managed Identity remains an explicit deployment option. One credential instance is shared by the run.
 """
 from __future__ import annotations
 

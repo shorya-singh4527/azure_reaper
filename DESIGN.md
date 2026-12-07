@@ -2,7 +2,7 @@
 
 Idle resource detection for Azure, starting with Event Hubs · Version 0.1 · 6 December 2026
 
-Status: v0.1 implemented and tested offline; validation against the Dev subscription is the next step. Audience: engineering managers and technical leads.
+Status: v0.1 implementation is present; Azure API validation against the Dev subscription remains the next step. Audience: executives, engineering managers and technical leads.
 
 ## 1. Executive summary
 
@@ -21,7 +21,7 @@ Azure Reaper is a read-only, scheduled tool that finds Azure resources that are 
 
 **What it deliberately does not do.** It never deletes, modifies or approves anything. A finding is a prompt for a conversation with the owning team, not a decision.
 
-**Where we are.** The code for v0.1 is complete, and 78 automated tests pass offline. It has not yet been run against the real Dev subscription. The first step is a one-namespace diagnostic (the probe) on the known 2021 namespace.
+**Where we are.** The v0.1 implementation is in place, and the repository contains an offline test suite. The tool has not yet been run against the real Dev subscription. The first step is a one-namespace diagnostic (the probe) on the known 2021 namespace.
 
 **Decisions we need from this group** are listed in section 14.
 
@@ -57,7 +57,7 @@ Automated deletion or remediation, dashboards, databases, Azure Functions, Kuber
 | Parameter | Decision |
 | --- | --- |
 | Runtime | Existing Linux VM, Python 3.10+ |
-| Authentication | Azure Managed Identity (Azure CLI credentials allowed for local testing only) |
+| Authentication | Azure CLI credential from the current `az login` session by default; Managed Identity is an explicit option |
 | Subscription scope | One Dev subscription |
 | Scheduling | Existing scheduler or Linux cron, weekly |
 | Storage | Local filesystem, JSON files |
@@ -66,11 +66,33 @@ Automated deletion or remediation, dashboards, databases, Azure Functions, Kuber
 
 ## 4. Architecture
 
-Figure 1 shows the layers. Each layer has one responsibility and talks only to its neighbours. Collectors are the only code that touches Azure. The detection and intelligence layers are plain functions over typed models, so they are tested without any Azure dependency.
+The architecture diagram shows the boundary between Azure reads and local processing. Collectors are the only code that calls Azure. Detection and reporting operate on typed records, so they can be exercised without Azure.
 
-&#91;embedded content: architecture · 7 layers, 4 collectors\]
+```mermaid
+flowchart LR
+  subgraph Azure[Azure - read only]
+    RG[Resource Graph and Event Hubs]
+    MON[Azure Monitor]
+    COST[Cost Management]
+    SIG[ARM dependency signals]
+  end
 
-The highlighted boxes are the only code that calls Azure. Everything after the correlator works on typed data.
+  subgraph Reaper[Reaper]
+    COL[Collectors]
+    JOIN[Join by namespace ID]
+    DECIDE[Detect and explain]
+    HISTORY[Compare with prior scan]
+  end
+
+  REPORT[HTML, CSV and summary]
+  RG --> COL
+  MON --> COL
+  COST --> COL
+  SIG --> COL
+  COL --> JOIN --> DECIDE --> HISTORY --> REPORT
+```
+
+Only the collectors call Azure. After collection, Reaper joins typed results by namespace ID and applies local rules.
 
 | Layer | Responsibility | Main modules |
 | --- | --- | --- |
@@ -98,14 +120,26 @@ A resource type is a crawler that implements one small interface (run a scan, re
 
 ## 5. How a scan runs
 
-Figure 2 shows the sequence. In words:
+The scan flow is:
 
-&#91;embedded content: scan sequence · 5 participants, 10 steps\]
+```mermaid
+flowchart TD
+  START[Weekly scheduler] --> CONFIG[Validate configuration]
+  CONFIG --> LOCK[Acquire scan lock]
+  LOCK --> AUTH[Create credential from az login]
+  AUTH --> SUB[Confirm subscription access]
+  SUB --> INV[Discover namespaces]
+  INV --> COLLECT[Collect metrics, cost and dependency signals]
+  COLLECT --> ASSESS[Join evidence and assess each namespace]
+  ASSESS --> COMPARE[Compare with prior findings]
+  COMPARE --> SAVE[Save snapshots and reports]
+  SAVE --> STATUS[Return scan status to scheduler]
+```
 
-The two highlighted arrows are the only places data crosses the boundary: reads from Azure and writes to local files.
+The flow has three visible phases: collect evidence, assess it, then save and report. Azure calls happen during discovery and collection; later steps work from collected records.
 
 1. Cron starts the program. It validates configuration and fails fast on any problem, listing all of them.
-2. It takes an exclusive lock so two scans can never overlap, generates a scan ID and authenticates once with Managed Identity.
+2. It takes an exclusive lock so two scans can never overlap, generates a scan ID and authenticates once using the Azure CLI credential (`az login`), by default.
 3. It confirms access to the subscription.
 4. The Event Hubs crawler collects inventory, then metrics and dependency signals per namespace, then cost once for the whole subscription.
 5. It correlates the data, runs detection, and builds findings with confidence and recommendations.
@@ -116,11 +150,20 @@ Collectors fail independently. If cost collection fails, inventory and activity 
 
 ## 6. Detection and decision logic
 
-Figure 3 shows the flow. The rules are intentionally simple and explainable.
+The activity decision is intentionally simple and explainable:
 
-&#91;embedded content: decision flow · 2 decisions, 3 outcomes\]
+```mermaid
+flowchart TD
+  START[Required metrics for lookback window] --> POS{Any positive activity?}
+  POS -->|Yes| ACTIVE[Active]
+  POS -->|No| COMPLETE{All required metrics have data?}
+  COMPLETE -->|Yes, all zero| IDLE[Potentially idle]
+  COMPLETE -->|No| UNKNOWN[Unknown]
+  IDLE --> REVIEW[Owner reviews evidence and dependencies]
+  UNKNOWN --> REVIEW
+```
 
-Only a complete, all-zero reading produces an idle verdict. Anything else is active or unknown.
+Only a complete, all-zero reading produces a potentially idle verdict. A finding then goes to owner review; the verdict never triggers a resource change.
 
 ### Activity state (per namespace)
 
@@ -190,9 +233,20 @@ Finding identity is a stable hash of the resource ID and finding type, so the sa
 
 ### How findings change over time
 
-Figure 4 shows the lifecycle. The key rule: a previous finding is resolved only if the inventory succeeded and the namespace is either gone or positively observed as active. If the scan was incomplete, or the namespace is now unknown, the finding is carried forward and clearly marked. A bad week can never silently close a real finding.
+The finding lifecycle follows one key rule: a previous finding is resolved only if the inventory succeeded and the namespace is either gone or positively observed as active. If the scan was incomplete, or the namespace is now unknown, the finding is carried forward and clearly marked. A bad week can never silently close a real finding.
 
-&#91;embedded content: finding lifecycle · 4 states\]
+```mermaid
+stateDiagram-v2
+  [*] --> New: first detected
+  New --> Persistent: still potentially idle
+  Persistent --> Persistent: remains potentially idle
+  New --> Resolved: active, gone or excluded
+  Persistent --> Resolved: active, gone or excluded
+  New --> Carried: scan cannot confirm
+  Persistent --> Carried: scan cannot confirm
+  Carried --> Persistent: evidence confirms idle
+  Carried --> Resolved: active, gone or excluded
+```
 
 A scan that cannot confirm a resolution leaves the finding open and marked as carried forward.
 
@@ -202,7 +256,7 @@ The weekly comparison reports new, persistent, resolved and carried-forward find
 
 - **Least privilege.** Three read-only roles on the Dev subscription: Reader, Monitoring Reader, Cost Management Reader. No Contributor or Owner.
 - **Read-only by construction.** The program issues only GET requests plus two read-only POST queries (Resource Graph and Cost Management). An automated test asserts this.
-- **No secrets.** Managed Identity, no client secrets, no credentials in code or logs. One credential instance is shared across all calls.
+- **No secrets in the app.** The default uses the signed-in Azure CLI session after `az login`; no client secret is configured or logged. One credential instance is shared across all calls. Managed Identity remains available as an explicit mode for a future host deployment.
 - **Protected output.** Inventory is sensitive, so files are owner-only and path traversal is blocked.
 - **Safe reports.** HTML output is escaped and CSV cells are protected against spreadsheet formula injection.
 
@@ -223,7 +277,7 @@ Exit codes: 0 completed, 2 partial, 1 failed, 3 already running. Logs are struct
 
 ## 11. Testing and quality
 
-- 78 automated offline tests, all passing, plus one opt-in test that runs against a real subscription and only reads.
+- The repository includes unit and offline integration tests, plus an opt-in real-subscription smoke test that makes read-only calls. Run status must be confirmed in the target environment before presenting test results.
 - Unit tests cover idle, active, missing and partial metrics, age, cost enrichment, aggregation, confidence, history, storage, retry, reports and configuration validation.
 - A full end-to-end run through the real orchestrator against a simulated Azure covers the known scenarios, including cost failure, metric failure, a Resource Graph outage across weeks, and a namespace becoming active.
 - **Honest limit:** the Azure calls themselves have only been exercised against simulated responses. Static analysis (ruff, mypy) has not been run yet.
@@ -253,7 +307,7 @@ The probe command shows, for one namespace, what Azure returns, how each metric 
 
 | Decision | Chosen | Alternative | Why |
 | --- | --- | --- | --- |
-| Azure access | One REST client with Managed Identity tokens | Per-service Azure SDKs | Stable documented contracts, one place for retry and paging, fully testable offline. Switching to SDKs later only touches the collectors. |
+| Azure access | One REST client using `az login` credentials by default | Per-service Azure SDKs | Stable documented contracts, one place for retry and paging, fully testable offline. Managed Identity can be selected explicitly; switching to SDKs later only touches the collectors. |
 | Storage | Local JSON files | Database | Weekly volume is tiny, and no new infrastructure is needed. |
 | Hosting | Existing VM and cron | Azure Functions | Constraint: no new Azure resources. |
 | Unit of finding | Namespace | Individual Event Hub | Billing is per namespace. Hub-level activity is shown as supporting detail only. |
@@ -288,6 +342,47 @@ The probe command shows, for one namespace, what Azure returns, how each metric 
 5. Confirm that any deletion remains a manual, owner-approved action, and whether a future automated path should be considered at all.
 6. Agree whether to extend to additional subscriptions after phase 1.
 
+## 15. Component-by-component walkthrough
+
+This section is a presentation companion to the architecture overview. It explains the concrete modules, their inputs and outputs, and the reason each boundary exists.
+
+### Runtime path
+
+1. `main.py` parses command-line options. A normal invocation performs a scan; `--probe <namespace>` performs a focused diagnostic instead. It loads settings, policies and suppressions before contacting Azure, and translates the result into an exit code for cron or another scheduler.
+2. `config/loader.py` turns YAML into validated `Settings`, `Policies` and `Suppression` objects. This catches placeholder subscription IDs and invalid windows before a scan can produce misleading output.
+3. `auth/azure_auth.py` creates one Azure credential. The default is the active Azure CLI session (`az login`); `managed_identity` is available when explicitly selected for a host deployment. The same token credential is reused by the scan's ARM client.
+4. `engine/orchestrator.py` owns the scan lifecycle: scan ID, lock, subscription access check, crawler registry, collector statuses, history reconciliation, snapshots, reports and final status. It does not contain Event Hubs-specific detection rules.
+5. `engine/eventhub_crawler.py` implements the Event Hubs workflow. It runs inventory first, then metrics, cost and signals; correlates the results; evaluates exclusions; and generates findings for review.
+6. `reporting/` formats the resulting data for people and spreadsheets. `storage/` preserves the evidence and comparison baseline for the next run.
+
+### Collection boundary
+
+`collectors/arm_client.py` is the shared HTTP boundary. It obtains bearer tokens, makes REST calls, follows paged responses and delegates transient retry behavior to `utils/retry.py`. The inventory collector uses Resource Graph because it can enumerate a subscription efficiently; it uses Event Hubs management endpoints to enrich namespace properties and enumerate child hubs. The metrics collector discovers metric definitions at runtime so unsupported metrics are distinguishable from zero readings. The cost collector groups Cost Management rows by resource ID, preserving namespace billing attribution. The signals collector reads dependency and protection indicators. Collectors return typed records plus status/errors, allowing one collector's partial failure to be reported without throwing away unrelated data.
+
+`models/namespace.py`, `models/metrics.py`, `models/cost.py`, and `models/signals.py` are the collection contracts. `None`, empty tuples and explicit metric status values carry meaning: for example, a failed dependency query is not equivalent to a successful query that found no dependency.
+
+### Assessment boundary
+
+`engine/correlator.py` joins all collected facts using lower-case ARM IDs, which Azure treats case-insensitively. It creates `NamespaceContext` objects so the business rules can work without HTTP details.
+
+`policies/policy_engine.py` first determines whether a namespace is excluded and resolves an owner tag. For in-scope namespaces, `engine/idle_detector.py` applies required-metric rules. A positive measurement establishes activity; a complete set of observed zeros establishes potential idleness; incomplete evidence leads to unknown. `engine/age_detector.py` assesses age separately. `engine/confidence_engine.py` summarizes factors that weaken or strengthen the inactivity case, and `engine/recommendation_engine.py` turns the evidence into review steps. `engine/finding_aggregator.py` builds a stable namespace-level finding and removes duplicates. These steps are intentionally deterministic and explainable.
+
+The model boundary is in `models/context.py` and `models/finding.py`. A finding holds the state, reasons, metric evidence, confidence factors, cost fields, owner, dependency signals, recommendations, lifecycle status and timestamps. Reports therefore render a decision record, not just a resource name and a dollar amount.
+
+### Persistence, history and reporting boundary
+
+`storage/file_store.py` provides path confinement, owner-only output permissions, atomic replacement and corrupt-snapshot quarantine. `storage/lock.py` uses an exclusive filesystem lock to prevent overlapping scans. `storage/history.py` matches stable finding IDs across runs, tracks first detection and compares cost/activity. Its resolution rule requires positive evidence; if evidence is incomplete, old findings remain open and are marked carried forward.
+
+`reporting/report_builder.py` creates summary totals and a view model. `reporting/html_report.py` presents an executive summary plus per-namespace evidence and change history. `reporting/csv_report.py` provides a flat format and neutralizes formula-like cell values. The plain text summary is built alongside these outputs for quick operational sharing. `utils/logging.py`, `utils/time_utils.py` and `utils/serialization.py` provide structured operations data, consistent UTC windows and JSON-safe records.
+
+### Extension point
+
+`core/crawler.py` defines the crawler protocol and result types. `engine/orchestrator.py` selects enabled implementations from `CRAWLER_REGISTRY`. A future Service Bus crawler can reuse orchestration, models where appropriate, storage, history and reporting, while adding its own collectors and detector. This boundary keeps Azure API details from spreading into scan management or presentation code.
+
+### Demo narrative
+
+For an executive walkthrough, start with the business problem and read-only guarantee, then show the architecture flow. Explain that inventory answers “what exists,” metrics answer “was it used,” cost answers “what does it cost,” and signals answer “might something rely on it.” Show how those independent inputs produce active, potentially idle, unknown or excluded outcomes. Finish with one finding's evidence, confidence, owner/recommendations and trailing-month spend, then show how the next week's report distinguishes new, persistent, resolved and carried-forward cases. State clearly that potential monthly savings are a projection and that Reaper does not delete resources or measure realized savings.
+
 ## Appendix A. Repository layout
 
 - main.py: entry point (scan, or --probe for one namespace).
@@ -303,60 +398,10 @@ The probe command shows, for one namespace, what Azure returns, how each metric 
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| azure.authentication | azure\_cli | Use the current `az login` session; `managed\_identity` is optional |
 | metrics.lookback\_days | 90 | Observation window, 1 to 93 |
 | detection.minimum\_age\_days | 90 | Age threshold |
 | cost.cost\_type | actual | Actual or amortised cost |
 | cost.history\_days | 360 | Window for historical spend |
 | execution.mode | report\_only | The only supported mode |
 | idle.no\_data\_counts\_as\_zero | false | Treat empty metric series as zero, with lower confidence |
-
-## Appendix C. Mermaid source for the diagrams
-
-The architecture and scan sequence as Mermaid, for pasting into GitHub, Confluence or any slide tool that renders Mermaid.
-
-```mermaid
-flowchart TB
-  subgraph AZ["Azure (read-only)"]
-    RG["Resource Graph + Event Hubs API"]
-    MON["Azure Monitor Metrics"]
-    CM["Cost Management Query"]
-    ARM["ARM: Geo-DR, locks, Activity Log"]
-  end
-  subgraph COL["Collectors"]
-    INV["Inventory"]
-    MET["Metrics"]
-    COS["Cost"]
-    SIG["Signals"]
-  end
-  RG --> INV
-  MON --> MET
-  CM --> COS
-  ARM --> SIG
-  INV --> COR
-  MET --> COR
-  COS --> COR
-  SIG --> COR
-  COR["Correlator: joins by resource ID"] --> DET["Detection: idle activity, age"]
-  DET --> INT["Intelligence: policy, confidence, recommendations, findings"]
-  INT --> PER["Persistence: JSON snapshots, history, scan lock"]
-  PER --> REP["Reporting: HTML, CSV, summary"]
-```
-
-```mermaid
-sequenceDiagram
-  participant C as Cron
-  participant O as Orchestrator
-  participant K as Collectors
-  participant A as Azure APIs
-  participant F as Local files
-  C->>O: start weekly scan
-  O->>F: take scan lock, load last week's findings
-  O->>A: sign in, confirm subscription access
-  O->>K: run crawler
-  K->>A: read-only queries
-  A-->>K: responses, retried on 429 and 5xx
-  K-->>O: typed models and collector status
-  O->>O: correlate, detect, score, build findings
-  O->>F: compare history, save JSON, write HTML and CSV
-  O-->>C: exit code 0, 2, 1 or 3
-```
