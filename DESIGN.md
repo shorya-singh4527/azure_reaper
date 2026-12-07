@@ -355,6 +355,35 @@ This section is a presentation companion to the architecture overview. It explai
 5. `engine/eventhub_crawler.py` implements the Event Hubs workflow. It runs inventory first, then metrics, cost and signals; correlates the results; evaluates exclusions; and generates findings for review.
 6. `reporting/` formats the resulting data for people and spreadsheets. `storage/` preserves the evidence and comparison baseline for the next run.
 
+### File-level interaction map
+
+This diagram answers “which file calls which?” Solid arrows show the main scan path; the feedback arrow is the prior finding snapshot used during reconciliation.
+
+```mermaid
+flowchart TD
+  MAIN[main.py] --> CFG[config/loader.py]
+  MAIN --> ORCH[engine/orchestrator.py]
+  ORCH --> AUTH[auth/azure_auth.py]
+  ORCH --> LOCK[storage/lock.py]
+  ORCH --> CRAWL[engine/eventhub_crawler.py]
+  CRAWL --> COLLECT[collectors/eventhub_*]
+  COLLECT --> ARM[collectors/arm_client.py]
+  ARM --> AZURE[Azure REST APIs]
+  COLLECT --> MODELS[models/*.py]
+  CRAWL --> CORR[engine/correlator.py]
+  CORR --> DETECT[engine/*detector.py]
+  DETECT --> POLICY[policies/policy_engine.py]
+  DETECT --> INTEL[engine/confidence_engine.py and recommendation_engine.py]
+  INTEL --> FIND[engine/finding_aggregator.py]
+  FIND --> HISTORY[storage/history.py]
+  HISTORY --> ORCH
+  ORCH --> STORE[storage/file_store.py]
+  STORE --> REPORT[reporting/report_builder.py]
+  REPORT --> OUT[reporting/html_report.py and csv_report.py]
+```
+
+In words: `main.py` loads configuration and starts the orchestrator. The orchestrator creates auth and locking, then invokes the Event Hubs crawler. Collectors call Azure through the shared ARM client and return typed model data. The crawler correlates and assesses that data, builds findings, and the orchestrator reconciles history, stores snapshots, and writes reports.
+
 ### Collection boundary
 
 `collectors/arm_client.py` is the shared HTTP boundary. It obtains bearer tokens, makes REST calls, follows paged responses and delegates transient retry behavior to `utils/retry.py`. The inventory collector uses Resource Graph because it can enumerate a subscription efficiently; it uses Event Hubs management endpoints to enrich namespace properties and enumerate child hubs. The metrics collector discovers metric definitions at runtime so unsupported metrics are distinguishable from zero readings. The cost collector groups Cost Management rows by resource ID, preserving namespace billing attribution. The signals collector reads dependency and protection indicators. Collectors return typed records plus status/errors, allowing one collector's partial failure to be reported without throwing away unrelated data.
